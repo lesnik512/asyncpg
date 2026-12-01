@@ -7,12 +7,14 @@
 
 import asyncio
 import contextlib
+import copy
 import functools
 import gc
 import ipaddress
 import itertools
 import os
 import pathlib
+import pickle
 import platform
 import shutil
 import socket
@@ -411,7 +413,13 @@ class TestGssAuthentication(BaseTestAuthentication):
         except ModuleNotFoundError:
             raise unittest.SkipTest('k5test not installed')
 
-        cls.realm = K5Realm()
+        # Without canonicalization, the service principal follows the host
+        # asyncpg names, rather than whatever 127.0.0.1 resolves back to.
+        cls.realm = K5Realm(krb5_conf={'libdefaults': {
+            'dns_canonicalize_hostname': 'false',
+            'rdns': 'false',
+            'qualify_shortname': '""',
+        }})
         cls.addClassCleanup(cls.realm.stop)
         # Setup environment before starting the cluster.
         patch = unittest.mock.patch.dict(os.environ, cls.realm.env)
@@ -444,6 +452,16 @@ class TestGssAuthentication(BaseTestAuthentication):
     async def test_auth_gssapi_ok(self):
         conn = await self.connect(user=self.realm.user_princ)
         await conn.close()
+
+    async def test_auth_gssapi_load_balance_hosts(self):
+        # The only service principal is postgres/localhost, so this passes
+        # only if the resolved address authenticates under the host name.
+        conn = await self.connect(
+            user=self.realm.user_princ, load_balance_hosts='random')
+        try:
+            self.assertIsInstance(conn._addr, connect_utils._ResolvedAddr)
+        finally:
+            await conn.close()
 
     async def test_auth_gssapi_bad_srvname(self):
         # Service name mismatch.
@@ -1850,21 +1868,42 @@ class TestConnectionCleanup(tb.TestCase):
 
 class TestLoadBalanceHosts(tb.TestCase):
 
-    async def connect_order(self, **kwargs):
+    async def connect_targets(self, *, host, addresses, **kwargs):
+        """Each (address, TLS host name) tried, with host names resolved
+        through ``addresses`` and every connection attempt refused."""
         tried = []
 
         async def connect_addr(*, addr, **_):
-            tried.append(addr[0])
+            tried.append(addr if isinstance(addr, str) else
+                         (addr[0], connect_utils._server_hostname(addr)))
             raise ConnectionRefusedError
+
+        async def getaddrinfo(host, port, **_):
+            if host not in addresses:
+                raise socket.gaierror(socket.EAI_NONAME, 'unknown host')
+            # Entries are an IPv4 address string or a full sockaddr tuple.
+            return [(socket.AF_INET6 if isinstance(a, tuple) and len(a) == 4
+                     else socket.AF_INET,
+                     socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                     '', a if isinstance(a, tuple) else (a, port))
+                    for a in addresses[host]]
 
         with unittest.mock.patch.object(
             connect_utils, '_connect_addr', side_effect=connect_addr,
-        ):
-            with self.assertRaises(ConnectionRefusedError):
+        ), unittest.mock.patch.object(
+            self.loop, 'getaddrinfo', side_effect=getaddrinfo,
+        ) as resolver:
+            with self.assertRaises(OSError) as raised:
                 await asyncpg.connect(
-                    host=['first', 'second', 'third'], user='postgres',
-                    database='postgres', ssl=False, **kwargs)
-        return tried
+                    host=host, user='postgres', database='postgres',
+                    ssl=False, **kwargs)
+        return tried, resolver, raised.exception
+
+    async def connect_order(self, **kwargs):
+        hosts = ['first', 'second', 'third']
+        tried, _, _ = await self.connect_targets(
+            host=hosts, addresses={h: [h] for h in hosts}, **kwargs)
+        return [address for address, _ in tried]
 
     async def test_load_balance_hosts_disable_keeps_order(self):
         with unittest.mock.patch.object(
@@ -1879,9 +1918,11 @@ class TestLoadBalanceHosts(tb.TestCase):
 
     async def test_load_balance_hosts_random_shuffles_each_connect(self):
         orders = iter([[2, 0, 1], [1, 2, 0]])
+        # Each host here resolves to one address, whose shuffle is a no-op.
         with unittest.mock.patch.object(
             connect_utils.random, 'sample',
-            side_effect=lambda seq, k: [seq[i] for i in next(orders)],
+            side_effect=lambda seq, k: (
+                [seq[i] for i in next(orders)] if len(seq) > 1 else seq),
         ):
             self.assertEqual(
                 await self.connect_order(load_balance_hosts='random'),
@@ -1889,6 +1930,148 @@ class TestLoadBalanceHosts(tb.TestCase):
             self.assertEqual(
                 await self.connect_order(load_balance_hosts='random'),
                 ['second', 'third', 'first'])
+
+    async def test_load_balance_hosts_random_shuffles_resolved_addresses(self):
+        with unittest.mock.patch.object(
+            connect_utils.random, 'sample',
+            side_effect=lambda seq, k: list(reversed(seq)),
+        ):
+            tried, _, _ = await self.connect_targets(
+                host='db', load_balance_hosts='random', addresses={
+                    'db': ['192.0.2.1', '192.0.2.2', '192.0.2.1',
+                           ('fe80::1', 5432, 0, 3),
+                           ('2001:db8::1', 5432, 0, 0)],
+                })
+        self.assertEqual(tried, [('192.0.2.2', 'db'), ('192.0.2.1', 'db'),
+                                 ('2001:db8::1', 'db'), ('fe80::1%3', 'db')])
+
+    async def test_load_balance_hosts_random_keeps_family_order(self):
+        with unittest.mock.patch.object(
+            connect_utils.random, 'sample',
+            side_effect=lambda seq, k: list(reversed(seq)),
+        ):
+            tried, _, _ = await self.connect_targets(
+                host='db', load_balance_hosts='random', addresses={
+                    'db': [('2001:db8::1', 5432, 0, 0), '192.0.2.1',
+                           ('2001:db8::2', 5432, 0, 0), '192.0.2.2'],
+                })
+        self.assertEqual(tried, [('2001:db8::2', 'db'), ('2001:db8::1', 'db'),
+                                 ('192.0.2.2', 'db'), ('192.0.2.1', 'db')])
+
+    async def test_load_balance_hosts_random_empty_resolution(self):
+        tried, _, error = await self.connect_targets(
+            host='db', load_balance_hosts='random', addresses={'db': []})
+        self.assertEqual(tried, [])
+        self.assertIsInstance(error, socket.gaierror)
+        self.assertIn('resolved to no addresses', str(error))
+
+    async def test_load_balance_hosts_random_skips_unresolvable_host(self):
+        with unittest.mock.patch.object(
+            connect_utils.random, 'sample', side_effect=lambda seq, k: seq,
+        ):
+            tried, _, error = await self.connect_targets(
+                host=['missing', 'db'], load_balance_hosts='random',
+                addresses={'db': ['192.0.2.1']})
+            self.assertEqual(tried, [('192.0.2.1', 'db')])
+            self.assertIsInstance(error, ConnectionRefusedError)
+
+            tried, _, error = await self.connect_targets(
+                host=['missing'], load_balance_hosts='random', addresses={})
+            self.assertEqual(tried, [])
+            self.assertIsInstance(error, socket.gaierror)
+
+    async def test_load_balance_hosts_random_passes_unix_sockets(self):
+        tried, resolver, _ = await self.connect_targets(
+            host='/run/postgresql', port=5432, load_balance_hosts='random',
+            addresses={})
+        self.assertEqual(tried, ['/run/postgresql/.s.PGSQL.5432'])
+        resolver.assert_not_called()
+
+    async def test_load_balance_hosts_disable_leaves_resolution_to_loop(self):
+        tried, resolver, _ = await self.connect_targets(
+            host=['db'], addresses={'db': ['192.0.2.1']})
+        self.assertEqual(tried, [('db', 'db')])
+        resolver.assert_not_called()
+
+    def test_resolved_addr_copies_keep_hostname(self):
+        addr = connect_utils._ResolvedAddr('192.0.2.1', 5432, 'db')
+        for clone in (copy.copy(addr), pickle.loads(pickle.dumps(addr))):
+            self.assertEqual(clone, ('192.0.2.1', 5432))
+            self.assertEqual(clone.hostname, 'db')
+
+
+class TestConnectAttempts(tb.TestCase):
+
+    async def test_password_callable_runs_once_per_connect(self):
+        password = unittest.mock.Mock(return_value='secret')
+        seen = []
+
+        async def connect_addr(*, params, params_input, **_):
+            seen.append((params.password, params_input.password))
+            raise ConnectionRefusedError
+
+        with unittest.mock.patch.object(
+            connect_utils, '_connect_addr', side_effect=connect_addr,
+        ):
+            with self.assertRaises(ConnectionRefusedError):
+                await asyncpg.connect(
+                    host=['first', 'second', 'third'], user='postgres',
+                    database='postgres', ssl=False, password=password)
+        password.assert_called_once_with()
+        self.assertEqual(seen, [('secret', password)] * 3)
+
+    async def test_rejected_connection_closes_before_next_attempt(self):
+        rejected = unittest.mock.Mock(spec=pg_connection.Connection)
+        selected = unittest.mock.Mock(spec=pg_connection.Connection)
+        outcomes = iter([rejected, selected])
+        terminated_before_second = []
+
+        async def connect_addr(**_):
+            conn = next(outcomes)
+            if conn is selected:
+                terminated_before_second.append(rejected.terminate.called)
+            return conn
+
+        with unittest.mock.patch.object(
+            connect_utils, '_connect_addr', side_effect=connect_addr,
+        ), unittest.mock.patch.object(
+            connect_utils, '_can_use_connection', side_effect=[False, True],
+        ):
+            con = await asyncpg.connect(
+                host=['first', 'second'], user='postgres',
+                database='postgres', ssl=False,
+                target_session_attrs='primary')
+        self.assertIs(con, selected)
+        self.assertEqual(terminated_before_second, [True])
+        selected.terminate.assert_not_called()
+
+    async def test_prefer_standby_keeps_unmatched_until_the_end(self):
+        first = unittest.mock.Mock(spec=pg_connection.Connection)
+        second = unittest.mock.Mock(spec=pg_connection.Connection)
+        outcomes = iter([first, second])
+        terminated_before_second = []
+
+        async def connect_addr(**_):
+            conn = next(outcomes)
+            if conn is second:
+                terminated_before_second.append(first.terminate.called)
+            return conn
+
+        with unittest.mock.patch.object(
+            connect_utils, '_connect_addr', side_effect=connect_addr,
+        ), unittest.mock.patch.object(
+            connect_utils, '_can_use_connection', return_value=False,
+        ), unittest.mock.patch.object(
+            connect_utils.random, 'choice', side_effect=lambda seq: seq[1],
+        ):
+            con = await asyncpg.connect(
+                host=['first', 'second'], user='postgres',
+                database='postgres', ssl=False,
+                target_session_attrs='prefer-standby')
+        self.assertIs(con, second)
+        self.assertEqual(terminated_before_second, [False])
+        first.terminate.assert_called_once_with()
+        second.terminate.assert_not_called()
 
 
 class TestConnection(tb.ConnectedTestCase):
@@ -2661,6 +2844,31 @@ class TestSSLConnection(BaseTestSSLConnection):
                 'verify-ca', host='127.0.0.1', exc_type=ssl.SSLError)
             await self._test_sslmode_fails(
                 'verify-full', exc_type=ssl.SSLError)
+
+    async def test_ssl_load_balance_hosts_verifies_host_name(self):
+        # The server certificate names only DNS:localhost, so verify-full
+        # passes only if the resolved address is checked against the name.
+        negotiations = [False]
+        if self.cluster.get_pg_version() >= (17, 0):
+            negotiations.append(True)
+
+        for direct_tls in negotiations:
+            with self.subTest(direct_tls=direct_tls), mock_dot_postgresql():
+                con = await self.connect(
+                    dsn='postgresql://foo/postgres?sslmode=verify-full',
+                    host='localhost', user='ssl_user',
+                    load_balance_hosts='random', direct_tls=direct_tls)
+                try:
+                    self.assertTrue(con._protocol.is_ssl)
+                    self.assertIsInstance(
+                        con._addr, connect_utils._ResolvedAddr)
+                    self.assertEqual(con._addr.hostname, 'localhost')
+                    ipaddress.ip_address(con._addr[0])
+                    # Cancellation opens a second TLS connection to the
+                    # address.
+                    await self._test_cancellation_recovery(con)
+                finally:
+                    await con.close()
 
     async def test_sslmode_preserves_password_error(self):
         await self.con.execute(

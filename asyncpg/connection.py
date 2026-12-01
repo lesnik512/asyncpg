@@ -2151,9 +2151,13 @@ async def connect(dsn=None, *,
         ``postgres://user:password@host:port/database?option=value``.
         The following options are recognized by asyncpg: ``host``,
         ``port``, ``user``, ``database`` (or ``dbname``), ``password``,
-        ``passfile``, ``sslmode``, ``sslcert``, ``sslkey``, ``sslrootcert``,
-        and ``sslcrl``.  Unlike libpq, asyncpg will treat unrecognized
-        options as `server settings`_ to be used for the connection.
+        ``passfile``, ``service``, ``sslmode``, ``sslnegotiation``,
+        ``sslcert``, ``sslkey``, ``sslpassword``, ``sslrootcert``,
+        ``sslcrl``, ``ssl_min_protocol_version``,
+        ``ssl_max_protocol_version``, ``target_session_attrs``,
+        ``load_balance_hosts``, ``krbsrvname``, and ``gsslib``.  Unlike
+        libpq, asyncpg will treat unrecognized options as
+        `server settings`_ to be used for the connection.
 
         .. note::
 
@@ -2389,11 +2393,19 @@ async def connect(dsn=None, *,
         - ``"disable"`` - in the order they are listed
         - ``"random"`` - in a random order, chosen again on every
           connection attempt, which spreads connections (for example,
-          those of a pool) across the hosts
+          those of a pool) across the hosts.  Each host name is resolved
+          and its addresses are tried in a random order too, so a single
+          name with several addresses spreads connections as well.  TLS
+          verification and GSSAPI still use the host name.
 
         If not specified, the value parsed from the *dsn* argument or the
         service file is used, or the value of the ``PGLOADBALANCEHOSTS``
         environment variable, or ``"disable"`` if neither is specified.
+
+        Addresses are shuffled only within each address family, and the
+        families keep the order the system resolver gave them.  An address
+        that does not answer can still use up *timeout* before the others
+        are tried.
 
     :param str krbsrvname:
         Kerberos service name to use when authenticating with GSSAPI. This

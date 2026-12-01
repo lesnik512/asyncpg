@@ -1024,7 +1024,10 @@ async def _create_ssl_connection(
     ssl_context: ssl_module.SSLContext,
     ssl_is_advisory: bool = False,
     retry: bool = False,
+    server_hostname: typing.Optional[str] = None,
 ) -> typing.Tuple[asyncio.Transport, _ProctolFactoryR]:
+    if server_hostname is None:
+        server_hostname = host
 
     tr, pr = await loop.create_connection(
         lambda: TLSUpgradeProto(loop, host, port,
@@ -1043,7 +1046,7 @@ async def _create_ssl_connection(
         if do_ssl_upgrade:
             try:
                 new_tr = await loop.start_tls(
-                    tr, pr, ssl_context, server_hostname=host)
+                    tr, pr, ssl_context, server_hostname=server_hostname)
                 if new_tr is None:
                     raise ConnectionError('connection closed during TLS '
                                           'handshake')
@@ -1069,7 +1072,8 @@ async def _create_ssl_connection(
 
         if do_ssl_upgrade:
             conn_factory = functools.partial(
-                conn_factory, ssl=ssl_context, server_hostname=host)
+                conn_factory, ssl=ssl_context,
+                server_hostname=server_hostname)
 
         sock = _get_socket(tr)
         sock = sock.dup()
@@ -1088,24 +1092,48 @@ async def _create_ssl_connection(
             raise
 
 
+class _ResolvedAddr(tuple):
+    """An ``(address, port)`` pair resolved from ``hostname``.
+
+    The connection goes to the address, while TLS verification and GSSAPI
+    use the host name, as libpq does when it resolves a host itself.
+    """
+
+    hostname: str
+
+    def __new__(cls, address, port, hostname):
+        self = super().__new__(cls, (address, port))
+        self.hostname = hostname
+        return self
+
+    def __getnewargs__(self):
+        return (*self, self.hostname)
+
+
+def _server_hostname(addr):
+    if isinstance(addr, _ResolvedAddr):
+        return addr.hostname
+    return addr[0]
+
+
 async def _connect_addr(
     *,
     addr,
     loop,
     params,
+    params_input,
     config,
     connection_class,
     record_class
 ):
+    """Connect to ``addr`` with ``params``, whose password is resolved.
+
+    ``params_input`` are the parameters as given, which the connection
+    keeps.
+    """
     assert loop is not None
+    assert not callable(params.password)
 
-    params_input = params
-    if callable(params.password):
-        password = params.password()
-        if inspect.isawaitable(password):
-            password = await password
-
-        params = params._replace(password=password)
     args = (addr, loop, config, connection_class, record_class, params_input)
 
     # prepare the params (which attempt has ssl) for the 2 attempts
@@ -1180,14 +1208,16 @@ async def __connect_addr(
         # if ssl and ssl_negotiation is `direct`, skip STARTTLS and perform
         # direct SSL connection
         connector = loop.create_connection(
-            proto_factory, *addr, ssl=params.ssl
+            proto_factory, *addr, ssl=params.ssl,
+            server_hostname=_server_hostname(addr),
         )
 
     elif params.ssl:
         connector = _create_ssl_connection(
             proto_factory, *addr, loop=loop, ssl_context=params.ssl,
             ssl_is_advisory=params.sslmode == SSLMode.prefer,
-            retry=retry and params.sslmode == SSLMode.prefer)
+            retry=retry and params.sslmode == SSLMode.prefer,
+            server_hostname=_server_hostname(addr))
     else:
         connector = loop.create_connection(proto_factory, *addr)
 
@@ -1295,44 +1325,124 @@ async def _can_use_connection(connection, attr: SessionAttribute):
     return await can_use(connection)
 
 
+async def _resolve_shuffled(addr, loop):
+    """The addresses a host name resolves to, in random order.
+
+    libpq's ``load_balance_hosts=random`` shuffles these as well as the
+    hosts.  Left to the event loop, every connection goes to the address the
+    system resolver sorts first; glibc puts an address on the client's own
+    subnet first, so each client would pin to one server.
+
+    Addresses are shuffled only among those of the same family, and the
+    families keep the resolver's order.  A family the client cannot reach
+    (an IPv6 address behind a firewall that drops packets, say) would
+    otherwise be tried first on some connects and stall them, where the
+    resolver would have put it last.
+    """
+    if isinstance(addr, str):
+        return (addr,)
+
+    host, port = addr
+    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    by_family = {}
+    for family, *_, sockaddr in infos:
+        by_family.setdefault(family, {})[
+            _ResolvedAddr(_sockaddr_host(sockaddr), port, host)] = None
+    if not by_family:
+        raise socket.gaierror(
+            socket.EAI_NONAME, f'{host!r} resolved to no addresses')
+    return [address
+            for addresses in by_family.values()
+            for address in random.sample(list(addresses), len(addresses))]
+
+
+async def _resolve_password(params):
+    if not callable(params.password):
+        return params
+    password = params.password()
+    if inspect.isawaitable(password):
+        password = await password
+    return params._replace(password=password)
+
+
+def _sockaddr_host(sockaddr):
+    # An IPv6 sockaddr carries its scope apart from the address string, so a
+    # link-local address needs it put back to stay on the same interface.
+    if len(sockaddr) == 4 and sockaddr[3]:
+        return f'{sockaddr[0]}%{sockaddr[3]}'
+    return sockaddr[0]
+
+
 async def _connect(*, loop, connection_class, record_class, **kwargs):
     if loop is None:
         loop = asyncio.get_event_loop()
 
     addrs, params, config = _parse_connect_arguments(**kwargs)
     target_attr = params.target_session_attrs
-    if params.load_balance_hosts is LoadBalanceHosts.random:
+    load_balance = params.load_balance_hosts is LoadBalanceHosts.random
+    if load_balance:
         addrs = random.sample(addrs, len(addrs))
+    # A password callable may mint a token; one per connect() is enough,
+    # however many hosts and addresses get tried.
+    resolved_params = await _resolve_password(params)
 
-    candidates = []
+    # Only prefer-standby can fall back to a connection that did not match.
+    keep_unmatched = target_attr == SessionAttribute.prefer_standby
+    unmatched = []
     chosen_connection = None
     last_error = None
     try:
         for addr in addrs:
-            try:
-                conn = await _connect_addr(
-                    addr=addr,
-                    loop=loop,
-                    params=params,
-                    config=config,
-                    connection_class=connection_class,
-                    record_class=record_class,
-                )
-                candidates.append(conn)
-                if await _can_use_connection(conn, target_attr):
-                    chosen_connection = conn
-                    break
-            except OSError as ex:
-                last_error = ex
-            except _NextHostSignal as ex:
-                last_error = ex.__cause__
+            if load_balance:
+                try:
+                    targets = await _resolve_shuffled(addr, loop)
+                except OSError as ex:
+                    last_error = ex
+                    continue
+            else:
+                targets = (addr,)
+
+            for target in targets:
+                conn = None
+                try:
+                    conn = await _connect_addr(
+                        addr=target,
+                        loop=loop,
+                        params=resolved_params,
+                        params_input=params,
+                        config=config,
+                        connection_class=connection_class,
+                        record_class=record_class,
+                    )
+                    usable = await _can_use_connection(conn, target_attr)
+                except OSError as ex:
+                    last_error = ex
+                except _NextHostSignal as ex:
+                    last_error = ex.__cause__
+                    continue
+                except BaseException:
+                    if conn is not None:
+                        conn.terminate()
+                    raise
+                else:
+                    if usable:
+                        chosen_connection = conn
+                        break
+                    if keep_unmatched:
+                        unmatched.append(conn)
+                        continue
+                # Do not wait for a rejected host to disconnect: its cleanup
+                # must neither delay the search nor outlive the event loop.
+                if conn is not None:
+                    conn.terminate()
+
+            if chosen_connection is not None:
+                break
         else:
-            if target_attr == SessionAttribute.prefer_standby and candidates:
-                chosen_connection = random.choice(candidates)
+            if unmatched:
+                chosen_connection = random.choice(unmatched)
     finally:
-        # Do not wait for rejected hosts to disconnect: their cleanup must
-        # neither delay a successful connection nor outlive the event loop.
-        for c in candidates:
+        for c in unmatched:
             if c is not chosen_connection:
                 c.terminate()
 
@@ -1369,7 +1479,8 @@ async def _cancel(*, loop, addr, params: _ConnectionParameters,
                     *addr,
                     loop=loop,
                     ssl_context=params.ssl,
-                    ssl_is_advisory=params.sslmode == SSLMode.prefer)
+                    ssl_is_advisory=params.sslmode == SSLMode.prefer,
+                    server_hostname=_server_hostname(addr))
             else:
                 tr, pr = await loop.create_connection(
                     CancelProto, *addr)

@@ -761,7 +761,10 @@ cdef class CoreProtocol:
                 'GSSAPI/SSPI authentication is only supported for TCP/IP '
                 'connections')
 
-        return service_name, self.address[0]
+        # An address resolved under load_balance_hosts keeps the host name
+        # it came from, which is what the service principal names.
+        return service_name, getattr(self.address, 'hostname',
+                                     self.address[0])
 
     cdef _auth_gss_step(self, bytes server_response):
         cdef:
